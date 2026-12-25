@@ -116,7 +116,6 @@ impl GraphLayout {
                     id,
                     name,
                     scope,
-                    relevance: _,
                     ..
                 } => {
                     let node_type = if id == &graph.root_entity.id {
