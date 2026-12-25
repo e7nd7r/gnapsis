@@ -113,11 +113,7 @@ impl GraphLayout {
         for node in &graph.nodes {
             match node {
                 QueryGraphNode::Entity {
-                    id,
-                    name,
-                    scope,
-                    relevance: _,
-                    ..
+                    id, name, scope, ..
                 } => {
                     let node_type = if id == &graph.root_entity.id {
                         NodeType::StartNode

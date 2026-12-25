@@ -11,7 +11,7 @@ use rmcp::{
     schemars::{self, JsonSchema},
     tool, tool_router, ErrorData as McpError,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::mcp::protocol::{OutputFormat, Response};
 use crate::mcp::server::McpServer;
@@ -55,6 +55,75 @@ fn spawn_visualizer(data: &QueryGraph) -> Result<(), McpError> {
 
     tracing::info!(path = %path_str, "Spawned visualizer process");
     Ok(())
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+/// Token threshold above which query results are written to a file.
+const FILE_OUTPUT_TOKEN_THRESHOLD: usize = 8000;
+
+/// Estimate tokens from a string (~1 token per 4 characters).
+fn estimate_tokens(text: &str) -> usize {
+    (text.len() as f32 * 0.25).ceil() as usize
+}
+
+/// Serialize data according to the output format. Returns (content, file extension).
+fn serialize_response<T: Serialize>(
+    data: &T,
+    format: OutputFormat,
+) -> Result<(String, &'static str), McpError> {
+    match format {
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(data).map_err(|e| {
+                McpError::internal_error(format!("Serialization failed: {e}"), None)
+            })?;
+            Ok((json, ".json"))
+        }
+        OutputFormat::Toon => {
+            let toon = serde_toon::to_string(data).map_err(|e| {
+                McpError::internal_error(format!("Serialization failed: {e}"), None)
+            })?;
+            Ok((toon, ".toon"))
+        }
+    }
+}
+
+/// Write content to a persisted temp file. Returns the file path.
+fn write_temp_file(content: &str, prefix: &str, suffix: &str) -> Result<String, McpError> {
+    let temp_file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| McpError::internal_error(format!("Failed to create temp file: {e}"), None))?;
+
+    std::fs::write(temp_file.path(), content)
+        .map_err(|e| McpError::internal_error(format!("Failed to write temp file: {e}"), None))?;
+
+    let temp_path = temp_file.into_temp_path();
+    let path = temp_path.to_string_lossy().to_string();
+    std::mem::forget(temp_path);
+
+    Ok(path)
+}
+
+/// Build an inline CallToolResult from an already-serialized string.
+fn inline_result(serialized: String, format: OutputFormat) -> Result<CallToolResult, McpError> {
+    match format {
+        OutputFormat::Json => {
+            let value: serde_json::Value = serde_json::from_str(&serialized).map_err(|e| {
+                McpError::internal_error(format!("Failed to parse JSON: {e}"), None)
+            })?;
+            Ok(CallToolResult::success(vec![rmcp::model::Content::json(
+                value,
+            )
+            .unwrap()]))
+        }
+        OutputFormat::Toon => Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+            serialized,
+        )])),
+    }
 }
 
 // ============================================================================
@@ -339,6 +408,80 @@ impl McpServer {
             spawn_visualizer(&result)?;
         }
 
-        Response(result, params.output_format).into()
+        // Serialize and check if output should go to a file
+        let format = params.output_format.unwrap_or(OutputFormat::Toon);
+        let (serialized, ext) = serialize_response(&result, format)?;
+        let output_tokens = estimate_tokens(&serialized);
+
+        if output_tokens > FILE_OUTPUT_TOKEN_THRESHOLD {
+            let path = write_temp_file(&serialized, "gnapsis-query-", ext)?;
+
+            tracing::info!(
+                path = %path,
+                output_tokens,
+                "Query result exceeds {} tokens, written to file",
+                FILE_OUTPUT_TOKEN_THRESHOLD
+            );
+
+            let summary = format!(
+                "Result written to file (~{} tokens, exceeds {} threshold).\n\
+                 Path: {}\n\n\
+                 Stats: {} nodes, {} edges, {} visited, {} pruned, ~{} entity tokens\n\
+                 Root: {} ({})",
+                output_tokens,
+                FILE_OUTPUT_TOKEN_THRESHOLD,
+                path,
+                result.nodes.len(),
+                result.edges.len(),
+                result.stats.nodes_visited,
+                result.stats.nodes_pruned,
+                result.stats.estimated_tokens,
+                result.root_entity.name,
+                result.root_entity.id,
+            );
+
+            Ok(CallToolResult::success(vec![rmcp::model::Content::text(
+                summary,
+            )]))
+        } else {
+            inline_result(serialized, format)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_estimate_rounds_up() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+    }
+
+    #[test]
+    fn serialize_uses_the_extension_of_the_format() {
+        let data = serde_json::json!({ "name": "root" });
+
+        let (json, ext) = serialize_response(&data, OutputFormat::Json).unwrap();
+        assert_eq!(ext, ".json");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            data
+        );
+
+        let (_, ext) = serialize_response(&data, OutputFormat::Toon).unwrap();
+        assert_eq!(ext, ".toon");
+    }
+
+    #[test]
+    fn temp_file_outlives_the_call() {
+        let path = write_temp_file("content", "gnapsis-test-", ".json").unwrap();
+        let read = std::fs::read_to_string(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(read.unwrap(), "content");
+        assert!(path.ends_with(".json"));
     }
 }
