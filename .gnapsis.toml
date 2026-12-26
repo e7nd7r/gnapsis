@@ -15,4 +15,4 @@ path = "/Users/esteban/repos/gnapsis"
 
 [[project.sources]]
 id = "vault"
-path = "/Users/esteban/repos/e7nd7r-vault/projects/gnapsis"
+path = "/Users/esteban/repos/e7nd7r-cortex/vault/projects/gnapsis"
